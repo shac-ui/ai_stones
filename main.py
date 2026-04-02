@@ -19,25 +19,67 @@
 
 import argparse
 import sys
+import time
+import random
 import pandas as pd
 import yfinance as yf
 import warnings
 
 warnings.filterwarnings("ignore")
 
+# ─────────────────────────────────────────────
+# 创建全局 curl_cffi session（模拟 Chrome 浏览器，绕过 Yahoo 限速）
+# ─────────────────────────────────────────────
+try:
+    from curl_cffi import requests as curl_requests
+    _SESSION = curl_requests.Session(impersonate="chrome")
+except Exception:
+    _SESSION = None
 
-def fetch_data(ticker: str, period: str = "2y", interval: str = "1d") -> pd.DataFrame:
-    """下载股票数据，统一列名为小写"""
-    print(f"  正在下载 {ticker} 数据 ({period}, {interval})...")
-    df = yf.download(ticker, period=period, interval=interval, auto_adjust=True, progress=False)
-    if df.empty:
-        raise ValueError(f"无法获取 {ticker} 的数据，请检查代码是否正确")
-    df.columns = [c.lower() for c in df.columns]
-    # yfinance 多级列名处理
+
+def _normalize_df(df: pd.DataFrame) -> pd.DataFrame:
+    """统一列名为小写，处理 yfinance 多级列名"""
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = [c[0].lower() for c in df.columns]
-    df = df.dropna(subset=["close", "volume"])
-    return df
+    else:
+        df.columns = [c.lower() for c in df.columns]
+    return df.dropna(subset=["close", "volume"])
+
+
+def fetch_data(ticker: str, period: str = "2y", interval: str = "1d",
+               max_retries: int = 4) -> pd.DataFrame:
+    """
+    下载股票数据，含指数退避重试（应对 YFRateLimitError）。
+    优先使用 curl_cffi session 模拟浏览器，降低被限速概率。
+    """
+    print(f"  正在下载 {ticker} 数据 ({period}, {interval})...")
+    last_exc = None
+    for attempt in range(max_retries):
+        try:
+            kwargs = dict(
+                tickers=ticker,
+                period=period,
+                interval=interval,
+                auto_adjust=True,
+                progress=False,
+            )
+            if _SESSION is not None:
+                kwargs["session"] = _SESSION
+            df = yf.download(**kwargs)
+            if not df.empty:
+                return _normalize_df(df)
+            # 空数据也视为需要重试
+            raise ValueError("返回数据为空")
+        except Exception as exc:
+            last_exc = exc
+            wait = (2 ** attempt) + random.uniform(0.5, 1.5)
+            print(f"  ⚠ 第{attempt + 1}次尝试失败：{exc}  {wait:.1f}s 后重试...")
+            time.sleep(wait)
+
+    raise ValueError(
+        f"无法获取 {ticker} 的数据（重试 {max_retries} 次后仍失败）：{last_exc}\n"
+        "  建议：稍等片刻后再运行，或检查网络/股票代码是否正确"
+    )
 
 
 def run_single(ticker: str, period: str, capital: float, signal_only: bool):
@@ -107,13 +149,16 @@ def run_screen(tickers: list[str], period: str, top_n: int):
     from strategy import generate_signals, screen_portfolio
 
     stock_data = {}
-    for ticker in tickers:
+    for i, ticker in enumerate(tickers):
         try:
             df = fetch_data(ticker, period=period)
             df = generate_signals(df)
             stock_data[ticker] = df
         except Exception as e:
             print(f"  ⚠ {ticker} 数据获取失败：{e}")
+        # 批量请求之间加随机延时，避免触发限速
+        if i < len(tickers) - 1:
+            time.sleep(random.uniform(1.0, 2.5))
 
     if not stock_data:
         print("无有效数据，退出")
