@@ -50,25 +50,22 @@ def fetch_data(ticker: str, period: str = "2y", interval: str = "1d",
                max_retries: int = 4) -> pd.DataFrame:
     """
     下载股票数据，含指数退避重试（应对 YFRateLimitError）。
-    优先使用 curl_cffi session 模拟浏览器，降低被限速概率。
+    使用 Ticker.history() + curl_cffi session 模拟浏览器，规避限速。
     """
     print(f"  正在下载 {ticker} 数据 ({period}, {interval})...")
     last_exc = None
     for attempt in range(max_retries):
         try:
-            kwargs = dict(
-                tickers=ticker,
-                period=period,
-                interval=interval,
-                auto_adjust=True,
-                progress=False,
-            )
-            if _SESSION is not None:
-                kwargs["session"] = _SESSION
-            df = yf.download(**kwargs)
+            t = yf.Ticker(ticker, session=_SESSION)
+            df = t.history(period=period, interval=interval, auto_adjust=True)
             if not df.empty:
-                return _normalize_df(df)
-            # 空数据也视为需要重试
+                # 统一列名为小写，去掉 Dividends / Stock Splits 列
+                df.columns = [c.lower() for c in df.columns]
+                df = df[["open", "high", "low", "close", "volume"]].dropna(subset=["close", "volume"])
+                # 时区信息去掉，保留日期
+                if hasattr(df.index, "tz") and df.index.tz is not None:
+                    df.index = df.index.tz_localize(None)
+                return df
             raise ValueError("返回数据为空")
         except Exception as exc:
             last_exc = exc
